@@ -1,32 +1,9 @@
 import { createHmac } from "node:crypto";
 import { ApiError } from "./subsonic.js";
-import { MusicDrive, entry, mediaUrl, notFound, numericId, parse115JSON, redirects, upstream } from "./music-drive.js";
+import { MusicDrive, entry, mediaUrl, notFound, numericId, parse115JSON, playbackReason, redirects, responseMessage, upstream } from "./music-drive.js";
 
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const referer = "https://115.com/";
-// Keep human-readable Chinese and common English status words. Never echo arbitrary
-// ASCII tokens (account identifiers, tickets and URL parameters can look like words).
-const diagnosticWords = new Set(("115 app vip svip ip api http https web pc browser client url " +
-  "account access address authentication authorization bad blocked busy cannot check code denied " +
-  "download error expired failed file forbidden format from get illegal in invalid is it limit link login " +
-  "mismatch missing network no not of on only or parameter permission play please region request required restricted " +
-  "retry server service session sign source temporarily the time timeout to too unavailable " +
-  "unknown unsupported user valid verification wrong your").split(" "));
-
-function playbackReason(text, cookie, pickcode) {
-  const secrets = cookie.split(";").map(pair => pair.slice(pair.indexOf("=") + 1).trim());
-  for (const value of [pickcode, ...secrets]) {
-    if (value) text = text.replaceAll(value, "…");
-  }
-  const excerpt = text.replace(/<[^>]*>/g, " ")
-    .replace(/(?:https?:)?\/\/[^\s<>"'，。；！？]+/gi, "…")
-    .replace(/[^\p{Script=Han}\s，。！？：；、（）…]+/gu, token => {
-      const word = token.replace(/[.,!?:;]+$/, "");
-      return diagnosticWords.has(word.toLowerCase()) ? word : "…";
-    })
-    .replace(/…(?:\s*…)+/g, "…").replace(/\s+/g, " ").trim();
-  return excerpt.length > 160 ? excerpt.slice(0, 159) + "…" : excerpt;
-}
 
 function rejectionDetails(data, diagnostic) {
   // 115 uses several spellings and may return errno=0 alongside a nonzero code.
@@ -42,9 +19,7 @@ function rejectionDetails(data, diagnostic) {
   else if ([false, 0, "0", "false"].includes(data.state)) state = "false";
   fields.unshift("state=" + state);
 
-  const messages = [data.error, data.msg, data.error_msg, data.message]
-    .filter(value => typeof value === "string" && value.trim());
-  const text = [...new Set(messages)].join(" ");
+  const text = responseMessage(data);
   const reasons = [
     [/重新登[录陆]|未登[录陆]|登[录陆].{0,6}(过期|超时)/, "115 requested login."],
     [/验证(码|账号|身份)|安全验证/, "115 requested verification."],
@@ -56,7 +31,8 @@ function rejectionDetails(data, diagnostic) {
   ];
   const reason = reasons.find(([pattern]) => pattern.test(text))?.[1];
   if (!reason && text && diagnostic) {
-    const excerpt = playbackReason(text, diagnostic.cookie, diagnostic.pickcode);
+    const values = diagnostic.cookie.split(";").map(pair => pair.slice(pair.indexOf("=") + 1).trim());
+    const excerpt = playbackReason(text, [diagnostic.pickcode, ...values]);
     return "(" + fields.join(", ") + "). 115 message: " + (excerpt || "…");
   }
   return "(" + fields.join(", ") + "). " +

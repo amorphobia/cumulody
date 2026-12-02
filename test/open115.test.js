@@ -180,3 +180,29 @@ test("persistent GET and failed download POST handshakes report a bounded failur
     assert.ok(!message.includes("private upstream page"));
   }
 });
+
+test("an authenticated probe can read a redacted Open115 download rejection without retrying it", async () => {
+  const f = openFixture();
+  let downloads = 0;
+  let message = "示例原因：access denied https://cdn.115.com/file?ticket=private first pick 192.0.2.1";
+  const fetcher = (url, init) => {
+    if (url.pathname !== "/open/ufile/downurl") return f.fetcher(url, init);
+    downloads++;
+    return Response.json({ state: false, code: 590031, message, data: { url: "must-stay-private" } });
+  };
+  async function error(params) {
+    const response = await handle(player("stream", { id: song, ...params }), f.env, fetcher);
+    return (await response.json())["subsonic-response"].error;
+  }
+  assert.equal((await error({ c: "cumulody-probe", t: "invalid" })).code, 40);
+  assert.equal(downloads, 0);
+  const generic = "Open115 /open/ufile/downurl failed (HTTP 200, code 590031).";
+  assert.equal((await error({})).message, generic);
+  const result = await error({ c: "cumulody-probe" });
+  assert.ok(result.message.startsWith(generic + " 115 message: 示例原因：access denied"));
+  assert.doesNotMatch(result.message, /first|pick|private|cdn\.115|192\.0\.2\.1/);
+  message = "";
+  assert.equal((await error({ c: "cumulody-probe" })).message, generic + " 115 supplied no readable reason.");
+  assert.equal(downloads, 3);
+  assert.deepEqual(f.tokens, ["", "", ""]);
+});

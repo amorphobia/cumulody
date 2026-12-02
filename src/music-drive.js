@@ -47,6 +47,36 @@ export function parse115JSON(body) {
     typeof value === "number" && !Number.isSafeInteger(value) && context?.source ? context.source : value);
 }
 
+export function responseMessage(data) {
+  const messages = [data.error, data.msg, data.error_msg, data.message]
+    .filter(value => typeof value === "string" && value.trim());
+  return [...new Set(messages)].join(" ");
+}
+
+// Keep human-readable Chinese and common English status words. Never echo arbitrary
+// ASCII tokens (account identifiers, tickets and URL parameters can look like words).
+const diagnosticWords = new Set(("115 app vip svip ip api http https web pc browser client url " +
+  "account access address authentication authorization bad blocked busy cannot check code denied " +
+  "download error expired failed file forbidden format from get illegal in invalid is it limit link login " +
+  "mismatch missing network no not of on only or parameter permission play please region request required restricted " +
+  "retry server service session sign source temporarily the time timeout to too unavailable " +
+  "application authorized daily exceeded insufficient oauth quota scope token traffic " +
+  "unknown unsupported user valid verification wrong your").split(" "));
+
+export function playbackReason(text, secrets) {
+  for (const value of secrets) {
+    if (value) text = text.replaceAll(value, "…");
+  }
+  const excerpt = text.replace(/<[^>]*>/g, " ")
+    .replace(/(?:https?:)?\/\/[^\s<>"'，。；！？]+/gi, "…")
+    .replace(/[^\p{Script=Han}\s，。！？：；、（）…]+/gu, token => {
+      const word = token.replace(/[.,!?:;]+$/, "");
+      return diagnosticWords.has(word.toLowerCase()) ? word : "…";
+    })
+    .replace(/…(?:\s*…)+/g, "…").replace(/\s+/g, " ").trim();
+  return excerpt.length > 160 ? excerpt.slice(0, 159) + "…" : excerpt;
+}
+
 export class MusicDrive {
   constructor(env, fetcher, userAgent) {
     if (!numericId.test(env.DRIVE115_ROOT_CID ?? "")) throw new ApiError(0, "Configure the 115 music folder CID.", 503);

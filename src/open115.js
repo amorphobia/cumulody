@@ -1,5 +1,5 @@
 import { ApiError } from "./subsonic.js";
-import { MusicDrive, entry, mediaUrl, notFound, numericId, parse115JSON, upstream } from "./music-drive.js";
+import { MusicDrive, entry, mediaUrl, notFound, numericId, parse115JSON, playbackReason, responseMessage, upstream } from "./music-drive.js";
 import { openSuccess } from "./open115-tokens.js";
 
 const expiredAccess = new Set([99, 401, 40140123, 40140124, 40140125, 40140126]);
@@ -18,7 +18,7 @@ export class Open115 extends MusicDrive {
     return result;
   }
 
-  async api(path, params, method = "GET") {
+  async api(path, params, method = "GET", explainRejection = false) {
     const url = new URL("/open/" + path, "https://proapi.115.com");
     const form = new URLSearchParams(params);
     if (method === "GET") url.search = form;
@@ -61,7 +61,12 @@ export class Open115 extends MusicDrive {
       }
       if (response.status === 404 || code === 430004) throw notFound();
       const detail = Number.isSafeInteger(code) ? ", code " + code : "";
-      throw upstream("Open115 " + url.pathname + " failed (HTTP " + response.status + detail + ").");
+      let message = "Open115 " + url.pathname + " failed (HTTP " + response.status + detail + ").";
+      if (explainRejection) {
+        const reason = playbackReason(responseMessage(reply ?? {}), [accessToken, params.pick_code]);
+        message += /[\p{L}]/u.test(reason) ? " 115 message: " + reason : " 115 supplied no readable reason.";
+      }
+      throw upstream(message);
     }
   }
 
@@ -89,8 +94,8 @@ export class Open115 extends MusicDrive {
     return { item, pickcode: file.pick_code };
   }
 
-  async stream(song, request) {
-    const { data } = await this.api("ufile/downurl", { pick_code: song.pickcode }, "POST");
+  async stream(song, request, explainRejection = false) {
+    const { data } = await this.api("ufile/downurl", { pick_code: song.pickcode }, "POST", explainRejection);
     const link = data?.[song.item.id.slice(2)];
     if (!link || (link.pick_code && link.pick_code !== song.pickcode)) throw notFound();
     const url = mediaUrl(link.url?.url);

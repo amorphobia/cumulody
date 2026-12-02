@@ -20,6 +20,7 @@ test("token rotation is serialized, persisted across restarts and replaced by a 
     assert.equal(address, "https://passportapi.115.com/open/refreshToken");
     assert.equal(init.redirect, "manual");
     assert.equal(init.method, "POST");
+    assert.ok(init.body instanceof URLSearchParams);
     calls.push(init.body.get("refresh_token"));
     const id = calls.length;
     return Response.json({ state: 1, data: { access_token: "a" + id, refresh_token: "r" + id, expires_in: "7200" } });
@@ -103,7 +104,9 @@ function openFixture({ detail = file, invalidFirst = false, signed = "https://cd
       }
       assert.equal(url.pathname, "/open/ufile/downurl");
       assert.equal(init.method, "POST");
-      assert.deepEqual(Object.fromEntries(init.body), { pick_code: "pick" });
+      const outgoing = new Request(url, init);
+      assert.match(outgoing.headers.get("content-type"), /^multipart\/form-data;\s*boundary=.+/i);
+      assert.deepEqual([...await outgoing.formData()], [["pick_code", "pick"]]);
       return Response.json({ state: true, data: { [fid]: { url: { url: signed } } } });
     }
     assert.equal(url.hostname, "cdn.115.com");
@@ -184,11 +187,12 @@ test("persistent GET and failed download POST handshakes report a bounded failur
 test("an authenticated probe can read a redacted Open115 download rejection without retrying it", async () => {
   const f = openFixture();
   let downloads = 0;
+  let errno = "111";
   let message = "示例原因：access denied https://cdn.115.com/file?ticket=private first pick 192.0.2.1";
   const fetcher = (url, init) => {
     if (url.pathname !== "/open/ufile/downurl") return f.fetcher(url, init);
     downloads++;
-    return Response.json({ state: false, code: 590031, message, data: { url: "must-stay-private" } });
+    return Response.json({ state: false, code: 590031, errno, message, data: { url: "must-stay-private" } });
   };
   async function error(params) {
     const response = await handle(player("stream", { id: song, ...params }), f.env, fetcher);
@@ -199,9 +203,10 @@ test("an authenticated probe can read a redacted Open115 download rejection with
   const generic = "Open115 /open/ufile/downurl failed (HTTP 200, code 590031).";
   assert.equal((await error({})).message, generic);
   const result = await error({ c: "cumulody-probe" });
-  assert.ok(result.message.startsWith(generic + " 115 message: 示例原因：access denied"));
+  assert.ok(result.message.includes("(HTTP 200, code 590031, errno 111). 115 message: 示例原因：access denied"));
   assert.doesNotMatch(result.message, /first|pick|private|cdn\.115|192\.0\.2\.1/);
   message = "";
+  errno = "untrusted text";
   assert.equal((await error({ c: "cumulody-probe" })).message, generic + " 115 supplied no readable reason.");
   assert.equal(downloads, 3);
   assert.deepEqual(f.tokens, ["", "", ""]);

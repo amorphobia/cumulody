@@ -4,6 +4,10 @@ import { openSuccess } from "./open115-tokens.js";
 
 const expiredAccess = new Set([99, 401, 40140123, 40140124, 40140125, 40140126]);
 
+function numericCode(value) {
+  if ((typeof value === "number" || typeof value === "string") && /^-?\d{1,9}$/.test(value)) return Number(value);
+}
+
 export class Open115 extends MusicDrive {
   constructor(env, fetcher) {
     super(env, fetcher, "Cumulody/0.1");
@@ -20,8 +24,13 @@ export class Open115 extends MusicDrive {
 
   async api(path, params, method = "GET", explainRejection = false) {
     const url = new URL("/open/" + path, "https://proapi.115.com");
-    const form = new URLSearchParams(params);
-    if (method === "GET") url.search = form;
+    let body;
+    if (method === "GET") {
+      url.search = new URLSearchParams(params);
+    } else {
+      body = new FormData();
+      for (const [name, value] of Object.entries(params)) body.append(name, value);
+    }
     this.grant ??= await this.token();
     let retriedHandshake = false;
     let refreshedToken = false;
@@ -30,7 +39,7 @@ export class Open115 extends MusicDrive {
       let response;
       try {
         response = await this.fetcher(url, {
-          method, body: method === "POST" ? form : undefined, redirect: "manual", cache: "no-store",
+          method, body, redirect: "manual", cache: "no-store",
           headers: { authorization: "Bearer " + accessToken, "user-agent": this.userAgent }
         });
       } catch {
@@ -52,16 +61,20 @@ export class Open115 extends MusicDrive {
       let reply;
       try { reply = parse115JSON(await response.text()); } catch { /* Report HTTP or malformed JSON below. */ }
       if (response.ok && openSuccess(reply)) return reply;
-      const code = Number(reply?.code || reply?.errno);
-      if (response.status === 429 || code === 40140117) throw new ApiError(0, "Open115 rate-limited " + url.pathname + ". Retry later.", 503);
-      if (!refreshedToken && (response.status === 401 || expiredAccess.has(code))) {
+      const code = numericCode(reply?.code);
+      const errno = numericCode(reply?.errno);
+      const failure = code || errno;
+      if (response.status === 429 || failure === 40140117) throw new ApiError(0, "Open115 rate-limited " + url.pathname + ". Retry later.", 503);
+      if (!refreshedToken && (response.status === 401 || expiredAccess.has(failure))) {
         refreshedToken = true;
         this.grant = await this.token(generation);
         continue;
       }
-      if (response.status === 404 || code === 430004) throw notFound();
-      const detail = Number.isSafeInteger(code) ? ", code " + code : "";
-      let message = "Open115 " + url.pathname + " failed (HTTP " + response.status + detail + ").";
+      if (response.status === 404 || failure === 430004) throw notFound();
+      const fields = ["HTTP " + response.status];
+      if (code !== undefined) fields.push("code " + code);
+      if (errno !== undefined && (explainRejection || !code)) fields.push("errno " + errno);
+      let message = "Open115 " + url.pathname + " failed (" + fields.join(", ") + ").";
       if (explainRejection) {
         const reason = playbackReason(responseMessage(reply ?? {}), [accessToken, params.pick_code]);
         message += /[\p{L}]/u.test(reason) ? " 115 message: " + reason : " 115 supplied no readable reason.";

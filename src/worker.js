@@ -1,5 +1,7 @@
 import { Buffer } from "node:buffer";
 import { timingSafeEqual } from "node:crypto";
+export { Open115Tokens } from "./open115-tokens.js";
+import { Open115 } from "./open115.js";
 import { Drive115 } from "./drive115.js";
 import { ApiError, authenticate, reply } from "./subsonic.js";
 
@@ -62,7 +64,7 @@ export async function handle(request, env, fetcher = globalThis.fetch.bind(globa
     if (endpoint === "getMusicFolders") {
       return reply(format, { musicFolders: { musicFolder: [{ id: 1, name: "Music" }] } });
     }
-    const drive = new Drive115(env, fetcher);
+    const drive = env.DRIVE115_REFRESH_TOKEN ? new Open115(env, fetcher) : new Drive115(env, fetcher);
     switch (endpoint) {
       case "getIndexes": {
         if (params.has("musicFolderId") && params.get("musicFolderId") !== "1") throw new ApiError(70, "Music folder not found.");
@@ -73,6 +75,7 @@ export async function handle(request, env, fetcher = globalThis.fetch.bind(globa
       case "getSong": {
         const { item, pickcode } = await drive.song(itemId(params, "s-"));
         if (request.method === "POST" && params.get("c") === "cumulody-probe" && params.has("cookieProof")) {
+          if (drive instanceof Open115) throw new ApiError(10, "Cookie comparison is only available in Cookie mode. Run the standard Open115 probe.");
           return reply(format, { song: item, cumulodyComparison: comparePlayback(drive, pickcode, params) });
         }
         return reply(format, { song: item });

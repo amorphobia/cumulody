@@ -1,86 +1,66 @@
 # Cumulody
 
-Cumulody 让 Subsonic 播放器通过 Cloudflare Worker 读取个人 115 音乐目录。当前版本用于验证一件事：同一份原文件能否从你的账号经 Worker 连续播放，并在拖动进度条时从正确的字节位置继续。
+Cumulody 让 Subsonic 播放器通过 Cloudflare Worker 读取个人 115 音乐目录。提供一个已授权的 Open115 refresh token，即可浏览目录、播放原文件和拖动进度。歌曲 ID 取自 115 文件 ID，切换接入方式后仍可使用原 ID。
 
-## 本地试跑
+## 从 Cloudflare 网页部署
 
-使用 Node.js 22.13+（推荐 24 LTS）。在 115 网页中打开一个包含几首音乐的测试文件夹，记下地址中的 `cid`。选择具体的子目录，根目录 `0` 不受支持。第一次可选一首小于 200 MB 的 MP3、FLAC 或 M4A。
+1. 在 **Workers & Pages** 选择从 GitHub 导入本仓库，部署命令使用 `npx wrangler deploy`。已有 Cumulody Worker 的用户可以直接修改该 Worker 的设置。
+2. 在 Worker 的 **Settings → Variables and Secrets** 添加下表中的运行时配置，然后选择 **Deploy**。从旧版本迁移时只需新增 `DRIVE115_REFRESH_TOKEN`。保留原来的目录和播放器账号设置。
+3. 在播放器或下面的探针中使用生产地址。首次读取目录时，Worker 会向 115 换取访问凭据。只调用 `ping` 不会触发换取。
 
-在仓库根目录运行以下 PowerShell 命令：
+| 名称 | 建议类型 | 值 |
+| --- | --- | --- |
+| `DRIVE115_REFRESH_TOKEN` | Secret | 为此部署单独取得的 Open115 refresh token，仅填值。 |
+| `DRIVE115_ROOT_CID` | Text | 115 音乐目录地址中的数字 CID。请选择具体子目录，根目录 `0` 不受支持。 |
+| `SUBSONIC_USER` | Text | Cumulody 播放器用户名。 |
+| `SUBSONIC_PASSWORD` | Secret | 自定义的播放器密码。 |
+
+使用本人账号通过适用于该部署的 115 开放平台授权流程取得 refresh token。服务端使用它兑换 access token，无需另填 access token 或 App Secret。**为 Cumulody 单独授权**，Primuse、其他服务以及单独运行的本地实例各自使用独立授权。同一份 refresh token 在一个实例续期后，另一实例手里的旧值可能失效。
+
+Worker 会在同一个 Durable Object 中保存最新的凭据，并串行处理刷新。仓库的 Wrangler 配置会在部署时创建绑定。常规续期和重新部署都无需改动初始 Secret。授权过期或撤销时，在网页更新 `DRIVE115_REFRESH_TOKEN` 并部署，下一次访问会使用新授权。
+
+## 验证目录与播放
+
+在仓库根目录使用 Node.js 22.13 或更高版本。探针只需要播放器用户名和密码，它们可以来自 PowerShell 环境变量或本地 `.dev.vars`。
+
+```powershell
+$env:SUBSONIC_USER = Read-Host '播放器用户名'
+$env:SUBSONIC_PASSWORD = Read-Host '播放器密码' -MaskInput
+node --env-file-if-exists=.dev.vars scripts/probe.js https://cumulody.example.workers.dev
+```
+
+将地址换成实际 Worker 地址。也可以在地址后加上要测试的歌曲 ID。探针读取音乐目录，并分别请求原文件开头和中段的一个字节。两次均显示 `HTTP 206` 且 `Content-Range` 匹配，即可在播放器中验证播放和拖动。
+
+## 本地开发
+
+在本地验证 Open115 时，为本地开发使用独立的 refresh token。复制示例并填写引号内的值，再启动 Worker。在另一个终端运行 `npm run probe` 即可验证本地实例。
 
 ```powershell
 Copy-Item .dev.vars.example .dev.vars
 notepad .dev.vars
-```
-
-| 配置项 | 填写内容 |
-| --- | --- |
-| `DRIVE115_COOKIE` | 自己登录 115 网页后的 Cookie 请求头值。可从浏览器开发者工具的 Network 面板中，选择发往 `webapi.115.com` 的目录请求查看。仅复制值，保留分号，不含 `Cookie:`。 |
-| `DRIVE115_ROOT_CID` | 测试音乐目录的数字 CID，按字符串填写。 |
-| `SUBSONIC_USER` | 自定义的 Cumulody 播放器用户名。 |
-| `SUBSONIC_PASSWORD` | 为这个播放器账号单独设置的密码。 |
-
-保留模板里的引号。真实值只放入本地 `.dev.vars` 或 Cloudflare Worker Secrets，`.gitignore` 已排除本地配置。
-
-```powershell
 npm test
 npx wrangler@4 dev
 ```
 
-保持 Worker 运行，在同一目录另开一个终端：
+本地 Wrangler 将轮换后的凭据保存在被 Git 忽略的 `.wrangler` 目录中。清除该状态后，如初始令牌已失效，需要重新授权。
 
-```powershell
-npm run probe
-```
+## 接口与接入方式
 
-探针使用播放器凭据登录，从音乐目录找到一首歌，分别读取文件开头和中段的一个字节。两次都显示 `HTTP 206`，且 `Content-Range` 的位置和文件总大小均匹配，即通过。要重复验证特定曲目，可使用探针输出的歌曲 ID：
+| 接口 | 行为 |
+| --- | --- |
+| `ping`、`getOpenSubsonicExtensions` | 验证播放器凭据、发现 `formPost` 扩展。扩展发现可公开访问。 |
+| `getMusicFolders`、`getIndexes`、`getMusicDirectory` | 返回音乐库入口，分页读取当前目录的子目录和曲目。 |
+| `getSong` | 读取文件详情并检查它仍属于配置的音乐目录。 |
+| `stream` | 通过 Open115 获取原文件下载地址，由 Worker 转发 GET、HEAD 和 Range 请求。 |
 
-```powershell
-npm run probe -- http://127.0.0.1:8787 s-123456789
-```
+端点路径为 `/rest/<方法名>`，也接受 `.view` 后缀。默认返回 XML，`f=json` 返回 JSON。播放器使用 Subsonic 的 `u/t/s` 盐化令牌，支持 GET 查询参数和 POST 表单。Open115 的 Bearer 凭据只发送至 115 API。Worker 转发音频时只向播放器返回音频及相关响应头。
 
-## 部署到 Cloudflare Workers
-
-在仓库根目录运行：
-
-```powershell
-npx wrangler@4 login
-npx wrangler@4 deploy
-npx wrangler@4 secret put DRIVE115_COOKIE
-npx wrangler@4 secret put DRIVE115_ROOT_CID
-npx wrangler@4 secret put SUBSONIC_USER
-npx wrangler@4 secret put SUBSONIC_PASSWORD
-```
-
-每条 `secret put` 命令会提示输入对应的值。播放器凭据配置完成后，把部署输出的 Worker 地址传给探针。将示例 URL 换成实际地址：
-
-```powershell
-npm run probe -- https://cumulody.example.workers.dev
-```
-
-本地和云端各测一次，可以区分本机能取链但 Worker 出口无法播放的情况。轮换 Cookie 时重新执行 `npx wrangler@4 secret put DRIVE115_COOKIE` 即可。
-
-如果同一首歌在本地可以播放、在云端取播放地址时失败，用下面的命令对照两端的配置。把地址和歌曲 ID 换成自己的。命令可直接在有 `.dev.vars` 的仓库目录运行，无需启动本地 Worker。
+仅配置 `DRIVE115_COOKIE` 的已有实例可以继续使用旧版网页接口，并可用探针的 `--compare-local` 对照 Cookie。配置 refresh token 后，所有目录和音频请求都走 Open115。Cookie 模式的对照命令如下。
 
 ```powershell
 node --env-file-if-exists=.dev.vars scripts/probe.js https://cumulody.example.workers.dev s-123456789 --compare-local
 ```
 
-探针使用本地配置向 115 查询这首歌，再用一次性随机盐向已登录的云端接口校验 Cookie 和音乐取链请求。已有的同名环境变量优先于 `.dev.vars`。两行均为 `MATCH` 表示两端的 Cookie、请求方法、URL（含曲目的 pickcode）和程序设置的请求头一致。Cookie 不同时，第二项显示 `SKIPPED`。探针随后照常测试云端字节流。输出中不会出现 Cookie、pickcode 或签名链接。该对照覆盖 Cumulody 构造的请求，平台在传输时附加的信息不在对照范围内。
+曲目标题目前取自文件名。专辑与艺术家标签、封面、D1 索引以及 Feishin 的完整曲库浏览属于后续工作。
 
-## 已实现的接口
-
-| 接口 | 行为 |
-| --- | --- |
-| `ping`、`getOpenSubsonicExtensions` | 验证播放器凭据、发现 `formPost` 扩展。扩展发现可公开访问。 |
-| `getMusicFolders`、`getIndexes`、`getMusicDirectory` | 返回音乐库入口、根目录中的子目录和曲目，逐级浏览。目录列表从 115 分页读取。 |
-| `getSong` | 按 115 文件 ID 查找当前目录，再验证它仍在配置的音乐目录内。文件在音乐目录内改名或移动后保留歌曲 ID。 |
-| `stream` | 通过 115 网页音乐播放接口请求原文件，由 Worker 流式返回。支持 GET、HEAD 和字节 Range，上游返回 200、206 或 416 时保留对应状态。 |
-
-端点路径为 `/rest/<方法名>`，也接受 `.view` 后缀。默认返回 XML，`f=json` 返回 JSON。播放器使用 Subsonic 的 `u/t/s` 盐化令牌，支持 GET 查询参数和 POST 表单。115 账号 Cookie 只发往固定的 115 API 主机。获取音频时只使用上游为该下载签发的临时票据。
-
-播放时，Worker 先向 `/files/music` 请求原始音频。如果取不到可用的原文件流，再尝试原有的网页下载接口 `/files/download`。两个接口共用已配置的 115 Cookie。如果都失败，探针会分别显示音乐播放和文件下载失败的阶段。
-
-**当前限制**：曲目标题取自文件名，专辑和艺术家标签、封面、D1 索引以及 Feishin 的完整曲库浏览属于后续工作。探针验证字节流，实际播放、暂停和切歌仍需在播放器中验证。后续凭据管理按「受保护的管理页更新 Cookie → 扫码连接」推进。
-
-接口参考：[OpenSubsonic](https://opensubsonic.github.io/docs/opensubsonic-api/) · [115 网页接口的社区实现](https://github.com/ChenyangGao/p115client/blob/main/p115client/client.py) · [Cloudflare Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+[115 开放平台](https://open.115.com/) · [OpenSubsonic](https://opensubsonic.github.io/docs/opensubsonic-api/) · [Cloudflare Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)

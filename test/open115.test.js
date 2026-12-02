@@ -1,0 +1,144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { handle, Open115Tokens } from "../src/worker.js";
+
+function objectContext(records) {
+  let queue = Promise.resolve();
+  return { storage: { get: key => records.get(key), put: (key, value) => records.set(key, value) },
+    blockConcurrencyWhile(work) { const next = queue.then(work); queue = next.catch(() => {}); return next; } };
+}
+function tokenCall(broker, rejected = "") {
+  return broker.fetch(new Request("https://internal/token", { method: "POST", body: rejected }));
+}
+
+test("token rotation is serialized, persisted across restarts and replaced by a new dashboard seed", async t => {
+  const records = new Map();
+  const calls = [];
+  const env = { DRIVE115_REFRESH_TOKEN: "initial" };
+  t.mock.method(globalThis, "fetch", async (address, init) => {
+    assert.equal(address, "https://passportapi.115.com/open/refreshToken");
+    assert.equal(init.redirect, "manual");
+    assert.equal(init.method, "POST");
+    calls.push(init.body.get("refresh_token"));
+    const id = calls.length;
+    return Response.json({ state: 1, data: { access_token: "a" + id, refresh_token: "r" + id, expires_in: "7200" } });
+  });
+  let broker = new Open115Tokens(objectContext(records), env);
+  const get = async rejected => (await tokenCall(broker, rejected)).json();
+  const [a, b] = await Promise.all([get(), get()]);
+  assert.deepEqual(a, b);
+  assert.deepEqual(Object.keys(a).sort(), ["accessToken", "generation"]);
+  broker = new Open115Tokens(objectContext(records), env);
+  assert.deepEqual(await get(), a);
+  const [c, d] = await Promise.all([get(a.generation), get(a.generation)]);
+  assert.deepEqual(c, d);
+  assert.equal(c.accessToken, "a2");
+  records.get("grant").refreshAt = Date.now() - 1;
+  assert.equal((await get()).accessToken, "a3");
+  env.DRIVE115_REFRESH_TOKEN = "replacement";
+  assert.equal((await get()).accessToken, "a4");
+  assert.deepEqual(calls, ["initial", "r1", "r2", "replacement"]);
+});
+
+test("refresh throttling and revocation preserve the saved grant and do not disclose upstream bodies", async t => {
+  const env = { DRIVE115_REFRESH_TOKEN: "private-refresh" };
+  const storage = new Map();
+  let code = 40140117;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", () => {
+    calls++;
+    return Response.json({ state: false, code, message: env.DRIVE115_REFRESH_TOKEN, data: { access_token: "private-access" } });
+  });
+  const broker = new Open115Tokens(objectContext(storage), env);
+  const first = await tokenCall(broker);
+  assert.equal(first.status, 503);
+  assert.match((await first.json()).error, /rate-limited/);
+  await tokenCall(broker);
+  assert.equal(calls, 1);
+  code = 40140116;
+  env.DRIVE115_REFRESH_TOKEN = "changed";
+  const result = await (await tokenCall(broker)).json();
+  assert.match(result.error, /newly authorized/);
+  assert.doesNotMatch(result.error, /private-|changed/);
+  assert.equal(storage.size, 0);
+});
+
+const fid = "3470111331028305643";
+const song = "s-" + fid;
+const root = { cid: "42", name: "Music" };
+const album = { cid: "83", name: "Album" };
+const row = { fid, pid: "83", aid: "1", fn: "Music.flac", fc: "1", fs: 10, pc: "pick" };
+const file = { file_id: fid, file_name: row.fn, file_category: 1, size_byte: 10, pick_code: row.pc,
+  paths: [{ file_id: "42" }, { file_id: "83" }] };
+function player(endpoint, params = {}, init = {}) {
+  const query = new URLSearchParams({ u: "u", s: "salt", t: createHash("md5").update("pwdsalt").digest("hex"), f: "json", ...params });
+  return new Request("https://player.example/rest/" + endpoint + "?" + query, init);
+}
+function openFixture({ detail = file, invalidFirst = false, signed = "https://cdn.115.com/track" } = {}) {
+  const tokens = [], calls = [];
+  const env = { DRIVE115_REFRESH_TOKEN: "initial", DRIVE115_COOKIE: "old", DRIVE115_ROOT_CID: "42",
+    SUBSONIC_USER: "u", SUBSONIC_PASSWORD: "pwd", OPEN115_TOKENS: {
+      idFromName: name => name, get: () => ({ fetch: (_, init) => {
+        tokens.push(init.body);
+        return Response.json({ accessToken: init.body ? "renewed" : "first", generation: init.body ? "g2" : "g1" });
+      } })
+    } };
+  const fetcher = async (url, init) => {
+    const headers = new Headers(init.headers);
+    calls.push({ url, init, headers });
+    assert.equal(headers.get("cookie"), null);
+    if (url.hostname === "proapi.115.com") {
+      assert.ok(headers.get("authorization")?.startsWith("Bearer "));
+      if (invalidFirst && headers.get("authorization") === "Bearer first") return Response.json({ state: false, code: 40140125 });
+      if (url.pathname === "/open/ufile/files") {
+        const cid = url.searchParams.get("cid"), offset = Number(url.searchParams.get("offset"));
+        const path = cid === "83" ? [root, album] : [root];
+        const rows = cid === "83" ? [row] : offset === 0 ? [{ fc: "0", fid: "83", pid: "42", fn: "Album" }] : [{ ...row, pid: "42" }];
+        return Response.json({ state: true, path, count: cid === "83" ? 1 : 2, offset, data: rows });
+      }
+      if (url.pathname === "/open/folder/get_info") {
+        assert.equal(url.searchParams.get("file_id"), fid);
+        return Response.json({ state: true, data: detail });
+      }
+      assert.equal(url.pathname, "/open/ufile/downurl");
+      assert.equal(init.method, "POST");
+      assert.deepEqual(Object.fromEntries(init.body), { pick_code: "pick" });
+      return Response.json({ state: true, data: { [fid]: { url: { url: signed } } } });
+    }
+    assert.equal(url.hostname, "cdn.115.com");
+    assert.equal(headers.get("authorization"), null);
+    assert.equal(headers.get("user-agent"), calls.find(c => c.url.pathname === "/open/ufile/downurl").headers.get("user-agent"));
+    assert.equal(headers.get("range"), "bytes=5-5");
+    return new Response("x", { status: 206, headers: { "content-range": "bytes 5-5/10", "content-length": "1" } });
+  };
+  return { env, fetcher, calls, tokens };
+}
+
+test("Open115 lists folders and files, retains song IDs, and streams the requested Range without CDN credentials", async () => {
+  const f = openFixture({ detail: [file], invalidFirst: true });
+  const run = request => handle(request, f.env, f.fetcher);
+  const index = (await (await run(player("getIndexes"))).json())["subsonic-response"].indexes;
+  assert.equal(index.index[0].artist[0].id, "d-83");
+  assert.equal(index.child[0].id, song);
+  assert.deepEqual(f.tokens, ["", "g1"]);
+  const dir = (await (await run(player("getMusicDirectory", { id: "d-83" }))).json())["subsonic-response"].directory;
+  assert.equal(dir.child[0].size, 10);
+  const item = (await (await run(player("getSong", { id: song }))).json())["subsonic-response"].song;
+  assert.deepEqual(item, dir.child[0]);
+  const audio = await run(player("stream", { id: song }, { headers: { range: "bytes=5-5" } }));
+  assert.equal(audio.status, 206);
+  assert.equal(audio.headers.get("content-range"), "bytes 5-5/10");
+  assert.equal(await audio.text(), "x");
+});
+
+test("out-of-root songs, stale IDs and unrelated download hosts fail before any media fetch", async () => {
+  for (const options of [{ detail: { ...file, paths: [{ file_id: "9" }] } }, { detail: { ...file, file_id: "1" } },
+    { signed: "https://other.example/track" }]) {
+    const f = openFixture(options);
+    const result = await handle(player("stream", { id: song }), f.env, f.fetcher);
+    assert.equal((await result.json())["subsonic-response"].status, "failed");
+    assert.ok(f.calls.every(call => call.url.hostname === "proapi.115.com"));
+    if (options.detail) assert.equal(f.calls.length, 1);
+  }
+});

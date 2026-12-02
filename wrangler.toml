@@ -6,3 +6,11 @@ keep_vars = true
 
 [observability]
 enabled = false
+
+[[durable_objects.bindings]]
+name = "OPEN115_TOKENS"
+class_name = "Open115Tokens"
+
+[[migrations]]
+tag = "v1-open115"
+new_sqlite_classes = ["Open115Tokens"]

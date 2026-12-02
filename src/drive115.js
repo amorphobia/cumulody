@@ -1,19 +1,9 @@
-import { ApiError } from "./subsonic.js";
 import { createHmac } from "node:crypto";
+import { ApiError } from "./subsonic.js";
+import { MusicDrive, entry, mediaUrl, notFound, numericId, parse115JSON, redirects, upstream } from "./music-drive.js";
 
-const types = new Map(Object.entries({
-  flac: "audio/flac", mp3: "audio/mpeg", m4a: "audio/mp4", m4b: "audio/mp4",
-  aac: "audio/aac", ogg: "audio/ogg", opus: "audio/ogg", wav: "audio/wav",
-  aif: "audio/aiff", aiff: "audio/aiff", ape: "audio/ape", alac: "audio/mp4",
-  wv: "audio/wavpack", wma: "audio/x-ms-wma"
-}));
 const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const referer = "https://115.com/";
-const redirects = new Set([301, 302, 303, 307, 308]);
-const numericId = /^[1-9]\d*$/;
-const notFound = () => new ApiError(70, "Music item not found.");
-const upstream = message => new ApiError(0, message, 502);
-
 // Keep human-readable Chinese and common English status words. Never echo arbitrary
 // ASCII tokens (account identifiers, tickets and URL parameters can look like words).
 const diagnosticWords = new Set(("115 app vip svip ip api http https web pc browser client url " +
@@ -73,44 +63,13 @@ function rejectionDetails(data, diagnostic) {
     (reason ?? (text ? "115 supplied an unrecognized reason." : "115 supplied no reason text."));
 }
 
-function entry(row) {
-  const isDir = row.fc == null ? !row.fid || row.fid === "0" : String(row.fc) === "0";
-  const id = String(isDir ? row.cid : row.fid);
-  const name = row.n ?? row.fn ?? row.file_name;
-  if (!numericId.test(id) || typeof name !== "string") return null;
-  if (isDir) return { id: "d-" + id, parent: "d-" + row.pid, isDir, title: name };
-  const dot = name.lastIndexOf(".");
-  const suffix = dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
-  const contentType = types.get(suffix);
-  if (!contentType) return null;
-  const size = Number(row.s);
-  return {
-    id: "s-" + id, parent: "d-" + row.cid, isDir, title: name.slice(0, dot),
-    suffix, contentType, type: "music",
-    ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {})
-  };
-}
-
-function mediaUrl(value, base) {
-  if (typeof value !== "string" || !value) throw upstream("115 returned an empty media URL.");
-  if (!URL.canParse(value, base)) throw upstream("115 returned an invalid media URL.");
-  const url = new URL(value, base);
-  if (!/^(https?:)$/.test(url.protocol) || url.username || url.password || url.port ||
-      !/(^|\.)(115\.com|115cdn\.com|115cdn\.net|anxia\.com)$/.test(url.hostname)) {
-    throw upstream("115 returned an unrecognized media host.");
-  }
-  url.protocol = "https:";
-  return url;
-}
-
-export class Drive115 {
+export class Drive115 extends MusicDrive {
   constructor(env, fetcher) {
     if (!env.DRIVE115_COOKIE || !numericId.test(env.DRIVE115_ROOT_CID ?? "")) {
       throw new ApiError(0, "Configure the 115 Cookie and music folder CID.", 503);
     }
+    super(env, fetcher, userAgent);
     this.cookie = env.DRIVE115_COOKIE;
-    this.root = String(env.DRIVE115_ROOT_CID);
-    this.fetcher = fetcher;
   }
 
   webRequest(path, query) {
@@ -163,11 +122,7 @@ export class Drive115 {
     });
     let data;
     try {
-      // Some 115 responses encode IDs as bare integers beyond JS's safe range.
-      data = JSON.parse(body, (key, value, context) => {
-        if (typeof value === "number" && !Number.isSafeInteger(value) && context?.source) return context.source;
-        return value;
-      });
+      data = parse115JSON(body);
     } catch {
       throw upstream(`115 ${path} returned invalid JSON (HTTP ${response.status}).`);
     }
@@ -185,33 +140,7 @@ export class Drive115 {
       cid, aid: "1", cur: "1", show_dir: "1", count_folders: "1", record_open_time: "0",
       offset, limit, o: "file_name", asc: "1", custom_order: "2"
     }));
-    // An invalid CID may silently list the drive root. Verify the actual path on every page.
-    const path = data.path;
-    if (!Array.isArray(path) || String(path.at(-1)?.cid) !== cid ||
-        !path.some(folder => String(folder.cid) === this.root)) throw notFound();
-    if (!Array.isArray(data.data) || Number(data.offset) !== offset ||
-        !Number.isSafeInteger(Number(data.count)) || Number(data.count) < 0) {
-      throw upstream("Unexpected 115 directory page.");
-    }
-    return { path, rows: data.data, count: Number(data.count) };
-  }
-
-  async directory(cid) {
-    const child = [];
-    let offset = 0;
-    for (;;) {
-      const { path, rows, count } = await this.page(cid, offset, 500);
-      for (const row of rows) {
-        const item = entry(row);
-        if (item?.parent === "d-" + cid) child.push(item);
-      }
-      offset += rows.length;
-      if (offset >= count) {
-        return { id: "d-" + cid, name: path.at(-1).name, child,
-          ...(cid === this.root ? {} : { parent: "d-" + path.at(-2).cid }) };
-      }
-      if (!rows.length) throw upstream("The 115 directory changed during pagination. Retry browsing.");
-    }
+    return this.checkedPage(data, cid, offset);
   }
 
   async song(fid) {
@@ -244,58 +173,5 @@ export class Drive115 {
         throw upstream(`Music playback: ${musicError.message} File download: ${downloadError.message}`);
       }
     }
-  }
-
-  async serveMedia(url, lookupHeaders, item, request) {
-    const origin = url.origin;
-    const cookies = typeof lookupHeaders.getSetCookie === "function"
-      ? lookupHeaders.getSetCookie() : lookupHeaders.getAll("Set-Cookie");
-    // 115 may issue a short-lived download cookie in addition to the signed URL.
-    const ticket = cookies.map(cookie => cookie.split(";")[0].trim())
-      .find(cookie => /^[a-f0-9]{32}=[a-f0-9]{32}$/i.test(cookie));
-    for (let hop = 0; hop <= 5; hop++) {
-      const headers = new Headers({ "user-agent": userAgent, referer, "accept-encoding": "identity" });
-      if (ticket && url.origin === origin) headers.set("cookie", ticket);
-      for (const key of ["range", "if-range"]) {
-        if (request.headers.has(key)) headers.set(key, request.headers.get(key));
-      }
-      let response;
-      try {
-        response = await this.fetcher(url, {
-          headers, redirect: "manual", method: request.method === "HEAD" ? "HEAD" : "GET", signal: request.signal
-        });
-      } catch {
-        throw upstream("No HTTP response from the 115 media host.");
-      }
-      if (redirects.has(response.status)) {
-        await response.body?.cancel();
-        url = mediaUrl(response.headers.get("location"), url);
-        continue;
-      }
-      if (![200, 206, 416].includes(response.status) ||
-          (response.status !== 416 && /text\/html|application\/json/i.test(response.headers.get("content-type") ?? ""))) {
-        await response.body?.cancel();
-        throw upstream(`115 media request failed (HTTP ${response.status}).`);
-      }
-      const output = new Headers({ "cache-control": "private, no-store" });
-      for (const key of ["accept-ranges", "content-range", "etag", "last-modified"]) {
-        if (response.headers.has(key)) output.set(key, response.headers.get(key));
-      }
-      if (response.status === 416) {
-        await response.body?.cancel();
-        return new Response(null, { status: 416, headers: output });
-      }
-      const length = response.headers.get("content-length");
-      const total = response.status === 200 ? length :
-        /^bytes \d+-\d+\/(\d+)$/i.exec(output.get("content-range"))?.[1];
-      if (total != null && item.size != null && Number(total) !== item.size) {
-        await response.body?.cancel();
-        throw upstream("115 returned media with a different size from the original file.");
-      }
-      if (length !== null) output.set("content-length", length);
-      output.set("content-type", item.contentType);
-      return new Response(response.body, { status: response.status, headers: output });
-    }
-    throw upstream("Too many media redirects.");
   }
 }

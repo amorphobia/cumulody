@@ -31,6 +31,8 @@ node --env-file-if-exists=.dev.vars scripts/probe.js https://cumulody.example.wo
 
 将地址换成实际 Worker 地址。也可以在地址后加上要测试的歌曲 ID。探针读取音乐目录，并分别请求原文件开头和中段的一个字节。两次均显示 `HTTP 206` 且 `Content-Range` 匹配，即可在播放器中验证播放和拖动。
 
+如果 Open115 能列出曲目，但获取播放地址失败，可以在歌曲 ID 后加上 `--compare-pickcode`。Worker 会按文件 ID 在该曲目的父目录里找到对应记录，对照目录的 `pc` 和详情的 `pick_code`，再使用目录值测试两个位置。输出中的 `MATCH` 表示一致，`DIFFERENT` 表示不同，`UNAVAILABLE` 表示目录未提供可对照的值。普通播放器仍使用详情值。
+
 ## 本地开发
 
 在本地验证 Open115 时，为本地开发使用独立的 refresh token。复制示例并填写引号内的值，再启动 Worker。在另一个终端运行 `npm run probe` 即可验证本地实例。

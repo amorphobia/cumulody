@@ -107,6 +107,34 @@ export class Open115 extends MusicDrive {
     return { item, pickcode: file.pick_code };
   }
 
+  async listedPickcode({ id, parent }) {
+    let offset = 0;
+    for (;;) {
+      const { rows, count } = await this.page(parent.slice(2), offset, 500);
+      const row = rows.find(row => {
+        const item = this.directoryEntry(row);
+        return item?.id === id && item.parent === parent;
+      });
+      if (typeof row?.pc === "string" && row.pc.trim()) return row.pc;
+      offset += rows.length;
+      if (row || !rows.length || offset >= count) break;
+    }
+    throw upstream("Directory pickcode: UNAVAILABLE. The parent listing did not supply a pickcode for this track.");
+  }
+
+  async probeDirectoryStream(song, request) {
+    const pickcode = await this.listedPickcode(song.item);
+    const comparison = pickcode === song.pickcode ? "MATCH" : "DIFFERENT";
+    try {
+      const response = await this.stream({ item: song.item, pickcode }, request, true);
+      response.headers.set("X-Cumulody-Pickcode-Comparison", comparison);
+      return response;
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      throw new ApiError(error.code, "Directory pickcode: " + comparison + ". " + error.message, error.httpStatus);
+    }
+  }
+
   async stream(song, request, explainRejection = false) {
     const { data } = await this.api("ufile/downurl", { pick_code: song.pickcode }, "POST", explainRejection);
     const link = data?.[song.item.id.slice(2)];

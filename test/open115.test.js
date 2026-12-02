@@ -146,6 +146,63 @@ test("out-of-root songs, stale IDs and unrelated download hosts fail before any 
   }
 });
 
+function directoryProbe() {
+  return player("stream", { id: song, c: "cumulody-probe", comparePickcode: "1" },
+    { method: "POST", headers: { range: "bytes=5-5" } });
+}
+
+test("pickcode probe uses the matching directory row for each range and reports only the comparison", async () => {
+  for (const [detailCode, expected] of [["pick", "MATCH"], ["detail-private", "DIFFERENT"]]) {
+    const f = openFixture({ detail: { ...file, pick_code: detailCode } });
+    const offsets = [];
+    const response = await handle(directoryProbe(), f.env, (url, init) => {
+      if (url.pathname !== "/open/ufile/files") return f.fetcher(url, init);
+      assert.equal(url.searchParams.get("cid"), "83");
+      const offset = Number(url.searchParams.get("offset"));
+      offsets.push(offset);
+      const otherRows = [{ ...row, fid: "7", pc: "wrong-file" }, { ...row, pid: "42", pc: "wrong-parent" }];
+      return Response.json({ state: true, offset, count: 3, data: offset ? [row] : otherRows, path: [root, album] });
+    });
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get("x-cumulody-pickcode-comparison"), expected);
+    assert.equal(await response.text(), "x");
+    assert.deepEqual(offsets, [0, 2]);
+    assert.equal(f.calls.filter(c => c.url.pathname === "/open/ufile/downurl").length, 1);
+  }
+});
+
+test("pickcode probe reports a failed directory-code request once and preserves the upstream business error", async () => {
+  for (const [detailCode, expected] of [["pick", "MATCH"], ["detail-private", "DIFFERENT"]]) {
+    const f = openFixture({ detail: { ...file, pick_code: detailCode } });
+    let lookups = 0;
+    const response = await handle(directoryProbe(), f.env, (url, init) => {
+      if (url.pathname !== "/open/ufile/downurl") return f.fetcher(url, init);
+      lookups++;
+      assert.equal(init.body.get("pick_code"), row.pc);
+      return Response.json({ state: false, code: 590031, message: "服务异常" });
+    });
+    assert.equal(response.status, 502);
+    const { message } = (await response.json())["subsonic-response"].error;
+    assert.equal(message, "Directory pickcode: " + expected + ". Open115 /open/ufile/downurl failed (HTTP 200, code 590031). 115 message: 服务异常");
+    assert.equal(lookups, 1);
+  }
+});
+
+test("pickcode probe stops before download for an unrelated directory, missing track or missing directory value", async () => {
+  for (const [path, data] of [[[album], [row]], [[root, album], [{ ...row, aid: "7" }]], [[root, album], [{ ...row, pc: "" }]]]) {
+    const f = openFixture();
+    const response = await handle(directoryProbe(), f.env, (url, init) => {
+      if (url.pathname === "/open/ufile/files") return Response.json({ state: true, path, offset: 0, count: 1, data });
+      return f.fetcher(url, init);
+    });
+    const result = (await response.json())["subsonic-response"];
+    assert.equal(result.status, "failed");
+    if (path.includes(root)) assert.match(result.error.message, /Directory pickcode: UNAVAILABLE/);
+    else assert.equal(result.error.code, 70);
+    assert.deepEqual(f.calls.map(c => c.url.pathname), ["/open/folder/get_info"]);
+  }
+});
+
 test("a transient directory 525 retries the same page and leaves the auth retry available", async () => {
   const f = openFixture({ invalidFirst: true });
   const requests = [];

@@ -5,8 +5,9 @@ import { Drive115 } from "../src/drive115.js";
 async function main() {
   const [address, trackId, mode, ...extra] = process.argv.slice(2);
   const compare = mode === "--compare-local";
-  if ((mode && !compare) || extra.length || (compare && !/^s-[1-9]\d*$/.test(trackId)) || trackId === "--compare-local") {
-    throw new Error("Usage: node --env-file-if-exists=.dev.vars scripts/probe.js <worker-url> <song-id> [--compare-local]");
+  const comparePickcode = mode === "--compare-pickcode";
+  if ((mode && !compare && !comparePickcode) || extra.length || (trackId !== undefined && !/^s-[1-9]\d*$/.test(trackId))) {
+    throw new Error("Usage: node --env-file-if-exists=.dev.vars scripts/probe.js <worker-url> [<song-id> [--compare-local|--compare-pickcode]]");
   }
   const base = new URL(address || "http://127.0.0.1:8787");
   if (base.protocol !== "https:" && !(base.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname))) {
@@ -66,12 +67,22 @@ async function main() {
   console.log(`Track: ${track.id}  ${track.title}  (${track.size} bytes)`);
   for (const offset of [0, Math.floor(track.size / 2)]) {
     const range = `bytes=${offset}-${offset}`;
-    const response = await call("stream", { id: track.id, format: "raw" }, { range });
+    const streamParams = { id: track.id, format: "raw" };
+    if (comparePickcode) streamParams.comparePickcode = "1";
+    const response = await call("stream", streamParams, { range });
     if (response.status !== 206 || response.headers.get("content-range") !== `bytes ${offset}-${offset}/${track.size}`) {
       const detail = response.headers.get("content-type")?.includes("application/json")
         ? (await response.json())["subsonic-response"]?.error?.message : "";
       await response.body?.cancel().catch(() => {});
       throw new Error(`${range}: expected HTTP 206 and a matching Content-Range; got ${response.status}. ${detail || ""}`);
+    }
+    if (comparePickcode) {
+      const comparison = response.headers.get("x-cumulody-pickcode-comparison");
+      if (!["MATCH", "DIFFERENT"].includes(comparison)) {
+        await response.body?.cancel();
+        throw new Error("The Worker did not return a pickcode comparison. Check its deployed version.");
+      }
+      if (offset === 0) console.log("Directory pickcode: " + comparison);
     }
     assert.equal((await response.arrayBuffer()).byteLength, 1);
     console.log(`HTTP 206  ${response.headers.get("content-range")}`);

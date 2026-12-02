@@ -80,8 +80,15 @@ export async function handle(request, env, fetcher = globalThis.fetch.bind(globa
         }
         return reply(format, { song: item });
       }
-      case "stream":
-        return await drive.stream(await drive.song(itemId(params, "s-")), request, params.get("c") === "cumulody-probe");
+      case "stream": {
+        const probe = params.get("c") === "cumulody-probe";
+        const song = await drive.song(itemId(params, "s-"));
+        if (probe && request.method === "POST" && params.get("comparePickcode") === "1") {
+          if (!(drive instanceof Open115)) throw new ApiError(10, "The directory pickcode comparison requires Open115.");
+          return await drive.probeDirectoryStream(song, request);
+        }
+        return await drive.stream(song, request, probe);
+      }
       default:
         throw new ApiError(0, "Endpoint not implemented.");
     }

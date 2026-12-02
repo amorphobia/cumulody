@@ -142,3 +142,41 @@ test("out-of-root songs, stale IDs and unrelated download hosts fail before any 
     if (options.detail) assert.equal(f.calls.length, 1);
   }
 });
+
+test("a transient directory 525 retries the same page and leaves the auth retry available", async () => {
+  const f = openFixture({ invalidFirst: true });
+  const requests = [];
+  const result = await handle(player("getIndexes"), f.env, (url, init) => {
+    requests.push([url.href, init.headers.authorization]);
+    if (requests.length === 1) return new Response(null, { status: 525 });
+    return f.fetcher(url, init);
+  });
+  assert.equal((await result.json())["subsonic-response"].indexes.child[0].id, song);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.deepEqual(f.tokens, ["", "g1"]);
+});
+
+test("persistent GET and failed download POST handshakes report a bounded failure without refreshing tokens", async () => {
+  for (const endpoint of ["getIndexes", "stream"]) {
+    const f = openFixture();
+    const failures = [];
+    const result = await handle(player(endpoint, { id: song }), f.env, (url, init) => {
+      if (url.pathname === "/open/folder/get_info") return f.fetcher(url, init);
+      failures.push(init.method);
+      const ray = endpoint === "stream" ? "untrusted-header" : "deadbeef12345678-NRT";
+      return new Response("private upstream page", { status: 525, headers: { "cf-ray": ray } });
+    });
+    assert.equal(result.status, 502);
+    const { message } = (await result.json())["subsonic-response"].error;
+    assert.match(message, /TLS handshake failed \(HTTP 525\)/);
+    if (endpoint === "getIndexes") {
+      assert.deepEqual(failures, ["GET", "GET"]);
+      assert.match(message, /after one retry at .*Z, cf-ray deadbeef12345678-NRT/);
+    } else {
+      assert.deepEqual(failures, ["POST"]);
+      assert.doesNotMatch(message, /retry|untrusted-header/);
+    }
+    assert.deepEqual(f.tokens, [""]);
+    assert.ok(!message.includes("private upstream page"));
+  }
+});

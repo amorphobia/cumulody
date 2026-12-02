@@ -23,7 +23,9 @@ export class Open115 extends MusicDrive {
     const form = new URLSearchParams(params);
     if (method === "GET") url.search = form;
     this.grant ??= await this.token();
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let retriedHandshake = false;
+    let refreshedToken = false;
+    for (;;) {
       const { accessToken, generation } = this.grant;
       let response;
       try {
@@ -34,12 +36,26 @@ export class Open115 extends MusicDrive {
       } catch {
         throw upstream("No HTTP response from Open115 " + url.pathname + ".");
       }
+      if (response.status === 525) {
+        await response.body?.cancel();
+        if (method === "GET" && !retriedHandshake) {
+          retriedHandshake = true;
+          await new Promise(resolve => setTimeout(resolve, 500));
+          continue;
+        }
+        const ray = response.headers.get("cf-ray") ?? "";
+        const trace = /^[a-f\d]{16}(?:-[a-z]{3})?$/i.test(ray) ? ", cf-ray " + ray : "";
+        const attempts = retriedHandshake ? " after one retry" : "";
+        throw upstream("Open115 " + url.pathname + " TLS handshake failed (HTTP 525)" + attempts +
+          " at " + new Date().toISOString() + trace + ".");
+      }
       let reply;
       try { reply = parse115JSON(await response.text()); } catch { /* Report HTTP or malformed JSON below. */ }
       if (response.ok && openSuccess(reply)) return reply;
       const code = Number(reply?.code || reply?.errno);
       if (response.status === 429 || code === 40140117) throw new ApiError(0, "Open115 rate-limited " + url.pathname + ". Retry later.", 503);
-      if (attempt === 0 && (response.status === 401 || expiredAccess.has(code))) {
+      if (!refreshedToken && (response.status === 401 || expiredAccess.has(code))) {
+        refreshedToken = true;
         this.grant = await this.token(generation);
         continue;
       }
